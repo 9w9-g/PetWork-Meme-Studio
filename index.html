@@ -128,7 +128,7 @@ body{background:#fffaf0;color:#63432f}main{max-width:1180px;padding:22px 24px 40
 <div class="onboarding-grid">
 <section class="onboarding-card" aria-labelledby="uploadHeading">
   <div class="onboarding-title"><span class="onboarding-icon">↑</span><div><h2 id="uploadHeading">上传角色素材</h2><p>一张图片就能开始制作</p></div></div>
-  <div id="sharedUpload"><button id="uploadCard" class="upload-drop" type="button" aria-describedby="uploadHint"><span class="upload-icon" aria-hidden="true">+</span><span class="upload-copy"><b id="uploadTitle">上传角色</b><small id="uploadHint">推荐透明底、双臂前伸</small></span><span class="upload-chevron" aria-hidden="true">›</span></button><input id="file" type="file" accept="image/png,image/webp,image/jpeg" hidden><p id="uploadFeedback" role="status" aria-live="polite" hidden></p><button id="fixArms" type="button" hidden><span class="fix-icon" aria-hidden="true">✎</span><span class="fix-copy"><b>手动修正手臂选区</b><small>涂选或擦除自动分层的区域</small></span><span aria-hidden="true">›</span></button></div>
+  <div id="sharedUpload"><button id="uploadCard" class="upload-drop" type="button" aria-describedby="uploadHint"><span class="upload-icon" aria-hidden="true">+</span><span class="upload-copy"><b id="uploadTitle">上传角色</b><small id="uploadHint">推荐透明底、双臂前伸</small></span><span class="upload-chevron" aria-hidden="true">›</span></button><input id="file" type="file" accept="image/png,image/webp,image/jpeg" hidden><p id="uploadFeedback" role="status" aria-live="polite" hidden></p><button id="fixArms" type="button" hidden><span class="fix-icon" aria-hidden="true">✎</span><span class="fix-copy"><b>手动修正手臂 / 前爪</b><small>涂选需要敲键盘的手臂或前爪</small></span><span aria-hidden="true">›</span></button></div>
   <div class="upload-footnote">支持 PNG / WebP / JPG · 推荐透明背景或纯色背景</div>
 </section>
 <section class="guide-card" aria-labelledby="guideHeading">
@@ -252,8 +252,121 @@ function estimateArms(pixels,w,h){
   // retain the entire visible silhouette on the protruding side, including antialiasing
   if(pixels[i*4+3]>0&&(isLeft?x<boundary:x>boundary)){mask[i]=1;count++;}
  }
- return {mask,ok:count>0,side:isLeft?'left':'right',reason:'按轮廓估算前伸手臂'};
+ return {mask,ok:count>0,side:isLeft?'left':'right',reason:'按轮廓估算前伸手臂或前爪'};
 }
+
+/* General-purpose, alpha-aware limb analysis. */
+function estimateGeneralArms(pixels,w,h){
+ const mask=new Uint8Array(w*h), rows=[], bottom=new Int32Array(w);bottom.fill(-1);
+ let l=w,r=-1,t=h,b=-1,total=0;
+ for(let y=0;y<h;y++){let a=w,z=-1,n=0;for(let x=0;x<w;x++)if(pixels[(y*w+x)*4+3]>48){a=Math.min(a,x);z=x;n++;total++;l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=y;bottom[x]=y;}rows.push({l:a,r:z,n});}
+ if(!total)return {mask,ok:false,reason:'图片为空'};
+ const W=r-l+1,H=b-t+1;if(W<12||H<12||total/(w*h)>.94)return {mask,ok:false,reason:'请使用纯色或透明背景图片'};
+ const y0=t+Math.round(H*.30),y1=t+Math.round(H*.56);
+ let head=rows[y0];for(let y=y0;y<=y1;y++)if(rows[y].n>head.n)head=rows[y];
+ if(!head.n)return {mask,ok:false,reason:'未找到角色轮廓'};
+ const center=(head.l+head.r)/2;
+ // Detect two distinct distal tips using the lower silhouette (paws or hands).
+ // A real valley between tips is required; a flat torso edge is not a pair of limbs.
+ const rad=Math.max(1,Math.round(W*.018)), profile=new Float32Array(w);
+ for(let x=l;x<=r;x++){let sum=0,n=0;for(let z=Math.max(l,x-rad);z<=Math.min(r,x+rad);z++)if(bottom[z]>=0){sum+=bottom[z];n++;}profile[x]=n?sum/n:t;}
+
+ // Side-facing animals/humanoids: a frontward lower silhouette with a visible
+ // notch between two distal tips. Determine the front from head and upper torso,
+ // not from which side has more opaque body pixels.
+ let torsoSum=0,torsoN=0;
+ for(let y=t+Math.round(H*.55);y<t+Math.round(H*.67);y++)if(rows[y].n){torsoSum+=(rows[y].l+rows[y].r)/2;torsoN++}
+ const torso=torsoN?torsoSum/torsoN:center,forward=torso-center;
+ const frontLeft=forward>0,xx=p=>frontLeft?l+p:r-p;
+ if(Math.abs(forward)>W*.045){
+  const sm=p=>profile[xx(Math.max(0,Math.min(W-1,p)))];
+  let tip1=0;
+  for(let p=Math.round(W*.025);p<W*.22;p++)if(sm(p)>sm(tip1))tip1=p;
+  let valley=tip1;
+  for(let p=tip1+Math.round(W*.045);p<Math.min(W*.51,tip1+W*.30);p++)if(sm(p)<sm(valley))valley=p;
+  let tip2=valley;
+  // Pick the first distal plateau beyond the notch, rather than the rear torso.
+  for(let p=valley+Math.round(W*.025);p<Math.min(W*.67,valley+W*.27);p++){if(sm(p)>sm(tip2)+1)tip2=p;if(p>valley+W*.10&&sm(p)<sm(tip2)-H*.006)break;}
+  const notch=Math.min(sm(tip1),sm(tip2))-sm(valley);
+  if(tip2-valley>W*.045&&valley-tip1>W*.045&&notch>H*.018&&sm(tip1)>t+H*.79&&sm(tip2)>t+H*.84){
+   const tipBottom=[sm(tip1),sm(tip2)], roots=[Math.min(W*.63,valley+W*.15),Math.min(W*.86,tip2+W*.39)];
+   for(let i=0;i<2;i++){
+    const start=i?valley+Math.round(W*.015):0,tip=i?tip2:tip1,end=Math.floor(roots[i]),base=tipBottom[i];
+    for(let p=start;p<=end;p++){
+     const x=xx(p),u=Math.max(0,(p-tip)/Math.max(1,end-tip)),lift=u*H*(i?.17:.145);
+     const top=Math.max(t+H*(i?.64:.70),base-H*(i?.105:.115)-lift);
+     const bottomLimit=i?b:base+H*.013-lift*.53;
+     for(let y=Math.ceil(top);y<=Math.min(b,Math.floor(bottomLimit));y++)if(pixels[(y*w+x)*4+3]>0)mask[y*w+x]=1;
+    }
+   }
+   let n=0;for(const a of mask)n+=a;
+   if(n>total*.045&&n<total*.29)return {mask,ok:true,paired:true,side:frontLeft?'left':'right',reason:'按双前肢凹口与主体轮廓估算'};
+   mask.fill(0);
+  }
+ }
+
+ const peaks=[];for(let x=l+rad;x<=r-rad;x++){if(profile[x]<t+H*.80)continue;if(profile[x]>=profile[x-1]&&profile[x]>=profile[x+1])peaks.push(x)}
+ peaks.sort((a,b)=>profile[b]-profile[a]);let pair=null,best=0;
+ for(const a of peaks.slice(0,80))for(const z of peaks.slice(0,80)){if(z-a<W*.15||z-a>W*.80)continue;let valley=a;for(let x=a+1;x<z;x++)if(profile[x]<profile[valley])valley=x;const depth=Math.min(profile[a],profile[z])-profile[valley];if(depth>H*.035&&depth>best){best=depth;pair={a,z,valley};}}
+ if(pair){
+  const floor=t+H*.64;
+  for(const tip of [pair.a,pair.z]){
+   const peak=profile[tip],cut=Math.max(floor,Math.min(peak-H*.08,profile[pair.valley]-H*.025)),edge=Math.max(H*.08,Math.min(H*.22,peak-cut));
+   let xa=tip,xb=tip;while(xa>l&&profile[xa-1]>cut+edge*.18&&!(tip>pair.valley&&xa<=pair.valley+1))xa--;while(xb<r&&profile[xb+1]>cut+edge*.18&&!(tip<pair.valley&&xb>=pair.valley-1))xb++;
+   if(xb-xa<W*.045||xb-xa>W*.58)continue;
+   for(let x=xa;x<=xb;x++){const rise=Math.abs(x-tip)/Math.max(1,tip-xa,xb-tip);const yy=Math.max(floor,cut+edge*.22*rise*rise);for(let y=Math.ceil(yy);y<=bottom[x];y++)if(pixels[(y*w+x)*4+3]>0)mask[y*w+x]=1;}
+  }
+  let n=0,ns=[0,0];for(let i=0;i<mask.length;i++)if(mask[i]){n++;ns[i%w<pair.valley?0:1]++;}
+  if(n>total*.035&&n<total*.26&&Math.min(...ns)>total*.008)return {mask,ok:true,reason:'按双前肢轮廓估算',paired:true,side:center>(l+r)/2?'left':'right'};
+  mask.fill(0);
+ }
+ // A sideways, forward-reaching limb can be found without a distinct neck,
+ // including furry animals and characters with hair or collars over the shoulder.
+ const cut=t+Math.round(H*.66), core=Math.max(W*.12,(head.r-head.l+1)*.19);
+ let left=0,right=0;for(let y=cut;y<=b;y++)for(let x=l;x<=r;x++)if(pixels[(y*w+x)*4+3]>48){if(x<center-core)left++;if(x>center+core)right++;}
+ const isLeft=Math.abs(forward)>W*.045?frontLeft:left>right,dom=isLeft?left:right,other=isLeft?right:left;
+ const reaches=isLeft?center-l:r-center;
+ if(dom<total*.035||dom>total*.29||dom<other*1.35||reaches<W*.40)return {mask,ok:false,reason:'未能可靠识别前伸手臂或前爪'};
+ let n=0;for(let y=cut;y<=b;y++){const boundary=center+(isLeft?-core:core);for(let x=l;x<=r;x++)if((isLeft?x<boundary:x>boundary)&&pixels[(y*w+x)*4+3]>0){mask[y*w+x]=1;n++;}}
+ return {mask,ok:n>total*.025,reason:'按前伸轮廓估算',side:isLeft?'left':'right'};
+}
+// Distance from every selected pixel to its actual attachment to the unselected
+// opaque body. Propagation stays inside the selected foreground, not the background.
+function jointDistances(raw,mask,w,h){
+ const N=w*h,dist=new Int32Array(N);dist.fill(-1);const q=new Int32Array(N);let tail=0,head=0;
+ for(let i=0;i<N;i++)if(mask[i]&&raw[i*4+3]>0){const x=i%w;const joints=[x?i-1:-1,x<w-1?i+1:-1,i-w,i+w];if(joints.some(j=>j>=0&&j<N&&!mask[j]&&raw[j*4+3]>48)){dist[i]=0;q[tail++]=i}}
+ while(head<tail){const i=q[head++],x=i%w;for(const j of [x?i-1:-1,x<w-1?i+1:-1,i-w,i+w])if(j>=0&&j<N&&mask[j]&&raw[j*4+3]>0&&dist[j]===-1){dist[j]=dist[i]+1;q[tail++]=j}}
+ return dist;
+}
+function reinforceJoints(raw,body,mask,dist,w,h){
+ const out=new Uint8ClampedArray(body),band=Math.max(2,Math.round(Math.min(w,h)*.009));
+ for(let i=0;i<mask.length;i++)if(mask[i]&&dist[i]>=0&&dist[i]<=band&&raw[i*4+3]>=245)out.set(raw.subarray(i*4,i*4+4),i*4);
+ return out;
+}
+function buildJointFrames(arm,box,dist){
+ const w=arm.width,h=arm.height,src=arm.getContext('2d').getImageData(0,0,w,h).data;
+ const span=Math.max(1,box.maxX-box.minX,box.maxY-box.minY),pad=Math.ceil(span*.065)+4;
+ const x0=Math.max(0,box.minX-2),y0=Math.max(0,box.minY-2),cw=Math.min(w-x0,box.maxX-x0+3),ch=box.maxY-y0+3+pad;
+ const band=Math.max(2,Math.round(Math.min(w,h)*.009)),target=Math.max(5,span*.27);
+ const fieldH=h+pad+2,disp=new Float32Array(w*fieldH);let maxD=0;
+ for(let i=0;i<dist.length;i++)if(dist[i]>maxD)maxD=dist[i];
+ // Roots are pinned exactly, then gradually accelerate away from the seam.
+ // Bound slope to avoid opening cracks, folds or reversing the warp.
+ for(let i=0;i<dist.length;i++)if(dist[i]>band+2){const d=dist[i]-band-2,u=Math.min(1,d/target);disp[i]=Math.min(d*.32,span*.055*u*u*(3-2*u));}
+ // Extend field through transparent pixels vertically by nearest selected row.
+ // This avoids discontinuities at the moving distal outline.
+ for(let x=x0;x<x0+cw;x++){let prev=-1;for(let y=0;y<fieldH;y++){const i=y*w+x;if(y<h&&src[i*4+3]>0)prev=y;else if(prev>=0&&y-prev<=pad)disp[i]=disp[prev*w+x];}}
+ const frames=[];
+ for(let step=0;step<=16;step++){const amount=step/16,can=canvasOf(cw,ch),g=can.getContext('2d'),im=g.createImageData(cw,ch);
+  for(let xx=0;xx<cw;xx++)for(let yy=0;yy<ch;yy++){const x=x0+xx,dy=y0+yy;let sy=dy;
+   for(let k=0;k<7;k++){const y=Math.floor(sy),f=sy-y;const a=y>=0&&y<fieldH?disp[y*w+x]:0,b=y+1>=0&&y+1<fieldH?disp[(y+1)*w+x]:a;sy=dy-amount*(a*(1-f)+b*f);}
+   const lo=Math.floor(sy),f=sy-lo;if(lo<0||lo>=h)continue;
+   const a=(lo*w+x)*4,b=lo+1<h?a+w*4:-1,k=(yy*cw+xx)*4,aa=src[a+3]*(1-f),ab=b>=0?src[b+3]*f:0,alpha=aa+ab;if(alpha<.6)continue;
+   for(let p=0;p<3;p++)im.data[k+p]=(src[a+p]*aa+(b>=0?src[b+p]*ab:0))/alpha;im.data[k+3]=alpha;
+  }g.putImageData(im,0,0);frames.push({canvas:can,x:x0,y:y0});
+ }return frames;
+}
+
 function distributePixels(source,mask){
  const body=new Uint8ClampedArray(source),arms=new Uint8ClampedArray(source.length);
  for(let i=0;i<mask.length;i++)if(mask[i]){const j=i*4;arms.set(source.subarray(j,j+4),j);body.fill(0,j,j+4);}
@@ -265,11 +378,11 @@ function canvasOf(w,h){const n=document.createElement('canvas');n.width=w;n.heig
 function splitCharacter(out){
  sourceCanvas=out;const w=out.width,h=out.height;
  const raw=out.getContext('2d').getImageData(0,0,w,h);
- const result=estimateArms(raw.data,w,h);
+ let result=estimateArms(raw.data,w,h);if(!result.matched){const general=estimateGeneralArms(raw.data,w,h);if(general.ok&&(general.paired||!result.ok))result=general;}
  armMask=result.mask;repairInfo=result.reference||null;referenceAnchor=result.anchor||null;applyArmMask(armMask,result.anchor,repairInfo);if(result.matched&&v.size===100){v.size=180;$auto('size').value=180;$auto('sizeval').textContent=180;synchronizeQuick();}
  $auto('fixArms').hidden=false;
  if(splitReady){bodyUploadFeedback('');}
- else{bodyUploadFeedback(result.reason+'，请涂选手臂，或上传双臂前伸的图片。');}
+ else{bodyUploadFeedback(result.reason+'，请点击手动修正，涂选手臂或前爪。');}
 }
 // Reconstruct the small, normally occluded attachment zone before animating.
 // Never fill the hand silhouette, and never touch existing body pixels.
@@ -371,9 +484,15 @@ function applyArmMask(mask,anchor=null,reference=null){
   const left=sx/n<w/2;
   armCenter=anchor||{x:left?maxX:minX,y:sy/n,tipX:left?minX:maxX,tipY:sy/n};
   const bounds={minX,maxX,minY,maxY};
-  const repaired=reconstructAttachment(raw.data,parts.body,mask,w,h,bounds,armCenter,reference);
+  const joints=jointDistances(raw.data,mask,w,h);
+  if(!anchor){
+   let rx=0,ry=0,rn=0,far=0;for(let i=0;i<joints.length;i++){if(joints[i]===0){rx+=i%w;ry+=Math.floor(i/w);rn++;}far=Math.max(far,joints[i]);}
+   let tx=0,ty=0,tn=0;for(let i=0;i<joints.length;i++)if(joints[i]>far*.72){tx+=i%w;ty+=Math.floor(i/w);tn++;}
+   if(rn&&tn)armCenter={x:rx/rn,y:ry/rn,tipX:tx/tn,tipY:ty/tn};
+  }
+  const repaired=reinforceJoints(raw.data,reconstructAttachment(raw.data,parts.body,mask,w,h,bounds,armCenter,reference),mask,joints,w,h);
   const bg=autoBody.getContext('2d'),im=bg.createImageData(w,h);im.data.set(repaired);bg.putImageData(im,0,0);
-  armFrames=buildArmFrames(autoArms,bounds,armCenter,reference);
+  armFrames=buildJointFrames(autoArms,bounds,joints);
 
  }
  $auto('quickExport').textContent=splitReady?'导出 GIF':'导出 GIF（无独立手臂）';
@@ -414,7 +533,7 @@ function initMaskEditor(){
  $auto('eraseArm').onclick=()=>{brushErase=true;$auto('eraseArm').classList.add('selected');$auto('paintArm').classList.remove('selected')};
  $auto('clearMask').onclick=()=>{editingMask.fill(0);renderMask()};
  $auto('cancelMask').onclick=()=>$auto('maskDialog').close();
- $auto('saveMask').onclick=()=>{armMask=editingMask.slice();applyArmMask(armMask,referenceAnchor,repairInfo);if(splitReady){bodyUploadFeedback('已应用手臂选区。');placeOnKeyboard()}else{bodyUploadFeedback('未选中有效手臂，当前为普通摇摆。');}$auto('maskDialog').close()};
+ $auto('saveMask').onclick=()=>{armMask=editingMask.slice();referenceAnchor=null;repairInfo=null;applyArmMask(armMask);if(splitReady){bodyUploadFeedback('已应用手臂 / 前爪选区。')}else{bodyUploadFeedback('未选中有效手臂，当前为普通摇摆。');}$auto('maskDialog').close()};
 }
 
 
@@ -433,7 +552,7 @@ function processImage(target='body'){const rawImage=target==='body'?originalImag
   const cornerAlpha=cornerCoords.map(([x,y])=>d[(y*w+x)*4+3]);
   if(cornerAlpha.every(a=>a>220)){
   const corners=cornerCoords.map(([x,y])=>{let i=(y*w+x)*4;return [d[i],d[i+1],d[i+2]]});
-  const bg=[0,1,2].map(k=>corners.reduce((a,c)=>a+c[k],0)/4);const tolerance=58;const seen=new Uint8Array(w*h),q=new Int32Array(w*h);let head=0,tail=0;
+  const bg=[0,1,2].map(k=>corners.reduce((a,c)=>a+c[k],0)/4);const tolerance=26;const seen=new Uint8Array(w*h),q=new Int32Array(w*h);let head=0,tail=0;
   function add(x,y){if(x<0||y<0||x>=w||y>=h)return;const n=y*w+x;if(seen[n])return;const i=n*4;if(Math.abs(d[i]-bg[0])+Math.abs(d[i+1]-bg[1])+Math.abs(d[i+2]-bg[2])<tolerance*3){seen[n]=1;q[tail++]=n}}
   for(let x=0;x<w;x++){add(x,0);add(x,h-1)}for(let y=0;y<h;y++){add(0,y);add(w-1,y)}
   while(head<tail){const n=q[head++],x=n%w,y=(n/w)|0;add(x-1,y);add(x+1,y);add(x,y-1);add(x,y+1)}

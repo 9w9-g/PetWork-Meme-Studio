@@ -367,19 +367,70 @@ function buildJointFrames(arm,box,dist){
  }return frames;
 }
 
+
+/* Fast, conservative general mode: no limb removal or inpainting. */
+function quickPawMask(raw,w,h){
+ const mask=new Uint8Array(w*h),rows=[];let l=w,r=-1,t=h,b=-1,total=0;
+ for(let y=0;y<h;y++){let a=w,z=-1,n=0;for(let x=0;x<w;x++)if(raw[(y*w+x)*4+3]>100){a=Math.min(a,x);z=x;n++;total++;l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=y;}rows.push({a,z,n});}
+ if(!total||total/(w*h)>.94)return {mask,ok:false};
+ const W=r-l+1,H=b-t+1;if(W<12||H<12)return {mask,ok:false};
+ let head=0,hn=0,fl=0,fr=0;
+ for(let y=t+Math.floor(H*.22);y<t+H*.57;y++){const q=rows[y];if(q.n){head+=(q.a+q.z)/2*q.n;hn+=q.n;}}
+ const cx=hn?head/hn:(l+r)/2;
+ // More of the lower silhouette extending past the face indicates the front.
+ for(let y=t+Math.floor(H*.76);y<=b;y++){const q=rows[y];if(q.n){fl+=Math.max(0,cx-q.a);fr+=Math.max(0,q.z-cx);}}
+ let left=fl>=fr;
+ const front=left?l:r,sign=left?1:-1;
+ let n=0,tx=0,ty=0,tn=0;
+ for(let x=l;x<=r;x++){
+  const p=(x-front)*sign/W;
+  if(p>.74)continue;
+  const cut=t+H*(.76-.055*Math.sin(Math.PI*Math.min(1,p/.74))+.055*Math.max(0,(p-.58)/.16));
+  for(let y=Math.ceil(cut);y<=b;y++){const i=y*w+x;if(raw[i*4+3]>0){mask[i]=1;n++;if(y>t+H*.86&&p<.55){tx+=x;ty+=y;tn++;}}}
+ }
+ if(n<total*.025||n>total*.35||!tn)return {mask:new Uint8Array(w*h),ok:false};
+ return {mask,ok:true,side:left?'left':'right',soft:true,bounds:{l,r,t,b},anchor:{x:cx,y:t+H*.7,tipX:tx/tn,tipY:ty/tn}};
+}
+function buildSoftFrames(raw,mask,w,h,info){
+ const scale=Math.min(1,500/Math.max(w,h)),cw=Math.max(1,Math.round(w*scale)),ch=Math.max(1,Math.round(h*scale));
+ const flat=new Uint8ClampedArray(cw*ch*4),m=new Uint8Array(cw*ch),frames=[];
+ const B=info.bounds,H=Math.max(1,B.b-B.t),W=Math.max(1,B.r-B.l),left=info.side==='left';
+ for(let y=0;y<ch;y++)for(let x=0;x<cw;x++){const i=y*cw+x,j=Math.min(h-1,Math.round(y/scale))*w+Math.min(w-1,Math.round(x/scale));flat.set(raw.subarray(j*4,j*4+4),4*i);m[i]=mask[j]?1:0;}
+ const sm=u=>{u=Math.max(0,Math.min(1,u));return u*u*(3-2*u);};
+ const feather=new Float32Array(m.length);
+ for(let y=0;y<ch;y++)for(let x=0;x<cw;x++){if(!m[y*cw+x])continue;let a=0,n=0;for(let yy=Math.max(0,y-2);yy<=Math.min(ch-1,y+2);yy++)for(let xx=Math.max(0,x-2);xx<=Math.min(cw-1,x+2);xx++){n++;a+=m[yy*cw+xx];}feather[y*cw+x]=Math.min(1,a/n*1.7);}
+ for(let k=0;k<=8;k++){
+  const body=canvasOf(cw,ch),front=canvasOf(cw,ch),g=body.getContext('2d'),fg=front.getContext('2d'),bi=g.createImageData(cw,ch),fi=fg.createImageData(cw,ch),amount=k/8;
+  for(let y=0;y<ch;y++)for(let x=0;x<cw;x++){
+   const p=(left?x/scale-B.l:B.r-x/scale)/W,weight=1-sm((p-.60)/.35);
+   // Small continuous inverse warp of the whole image: permanently pin everything above the shoulder.
+   let sy=y+amount*Math.min(ch*.028,scale*H*.036)*weight*sm((y/scale-B.t-H*.60)/(H*.38));
+   const y0=Math.floor(sy),f=sy-y0;if(y0>=ch)continue;
+   const a=y0*cw+x,b=y0+1<ch?a+cw:a,i=y*cw+x,A=flat[a*4+3]*(1-f),D=(y0+1<ch?flat[b*4+3]:0)*f,alpha=A+D;
+   if(alpha<.5)continue;for(let j=0;j<3;j++){const c=(flat[a*4+j]*A+flat[b*4+j]*D)/alpha;bi.data[i*4+j]=fi.data[i*4+j]=c;}bi.data[i*4+3]=alpha;
+   const ma=feather[a]*(1-f)+(y0+1<ch?feather[b]*f:0);fi.data[i*4+3]=alpha*ma;
+  }g.putImageData(bi,0,0);fg.putImageData(fi,0,0);frames.push({body,canvas:front,x:0,y:0,soft:true});
+ }return frames;
+}
+function applySoftMask(raw,w,h,info){
+ autoBody=sourceCanvas;autoArms=sourceCanvas;armCenter=info.anchor;splitReady=true;softMode=true;armFrames=buildSoftFrames(raw,info.mask,w,h,info);
+ $auto('quickExport').textContent='导出 GIF';
+}
+
 function distributePixels(source,mask){
  const body=new Uint8ClampedArray(source),arms=new Uint8ClampedArray(source.length);
  for(let i=0;i<mask.length;i++)if(mask[i]){const j=i*4;arms.set(source.subarray(j,j+4),j);body.fill(0,j,j+4);}
  return {body,arms};
 }
-let sourceCanvas=null,armMask=null,autoBody=null,autoArms=null,armCenter=null,splitReady=false,splitSource=null,editingMask=null,painting=false,brushErase=false;
+let softMode=false,sourceCanvas=null,armMask=null,autoBody=null,autoArms=null,armCenter=null,splitReady=false,splitSource=null,editingMask=null,painting=false,brushErase=false;
 const $auto=id=>document.getElementById(id);
 function canvasOf(w,h){const n=document.createElement('canvas');n.width=w;n.height=h;return n;}
 function splitCharacter(out){
  sourceCanvas=out;const w=out.width,h=out.height;
  const raw=out.getContext('2d').getImageData(0,0,w,h);
  let result=estimateArms(raw.data,w,h);if(!result.matched){const general=estimateGeneralArms(raw.data,w,h);if(general.ok&&(general.paired||!result.ok))result=general;}
- armMask=result.mask;repairInfo=result.reference||null;referenceAnchor=result.anchor||null;applyArmMask(armMask,result.anchor,repairInfo);if(result.matched&&v.size===100){v.size=180;$auto('size').value=180;$auto('sizeval').textContent=180;synchronizeQuick();}
+ softMode=false;const quick=!result.matched?quickPawMask(raw.data,w,h):null;
+ if(quick?.ok){armMask=quick.mask;repairInfo=null;referenceAnchor=null;applySoftMask(raw.data,w,h,quick);if(v.size===100){v.size=160;$auto('size').value=160;$auto('sizeval').textContent=160;synchronizeQuick();}}else{armMask=result.mask;repairInfo=result.reference||null;referenceAnchor=result.anchor||null;applyArmMask(armMask,result.anchor,repairInfo);}if(result.matched&&v.size===100){v.size=180;$auto('size').value=180;$auto('sizeval').textContent=180;synchronizeQuick();}
  $auto('fixArms').hidden=false;
  if(splitReady){bodyUploadFeedback('');}
  else{bodyUploadFeedback(result.reason+'，请点击手动修正，涂选手臂或前爪。');}
@@ -472,6 +523,7 @@ function buildArmFrames(arm,box,anchor,reference){
 
 function applyArmMask(mask,anchor=null,reference=null){
  if(!sourceCanvas)return;
+ softMode=false;
  const w=sourceCanvas.width,h=sourceCanvas.height,raw=sourceCanvas.getContext('2d').getImageData(0,0,w,h);
  const parts=distributePixels(raw.data,mask);
  autoBody=canvasOf(w,h);autoArms=canvasOf(w,h);
@@ -552,8 +604,8 @@ function processImage(target='body'){const rawImage=target==='body'?originalImag
   const cornerAlpha=cornerCoords.map(([x,y])=>d[(y*w+x)*4+3]);
   if(cornerAlpha.every(a=>a>220)){
   const corners=cornerCoords.map(([x,y])=>{let i=(y*w+x)*4;return [d[i],d[i+1],d[i+2]]});
-  const bg=[0,1,2].map(k=>corners.reduce((a,c)=>a+c[k],0)/4);const tolerance=26;const seen=new Uint8Array(w*h),q=new Int32Array(w*h);let head=0,tail=0;
-  function add(x,y){if(x<0||y<0||x>=w||y>=h)return;const n=y*w+x;if(seen[n])return;const i=n*4;if(Math.abs(d[i]-bg[0])+Math.abs(d[i+1]-bg[1])+Math.abs(d[i+2]-bg[2])<tolerance*3){seen[n]=1;q[tail++]=n}}
+  const bg=[0,1,2].map(k=>corners.reduce((a,c)=>a+c[k],0)/4);const neutral=bg.every(c=>c>225)&&Math.max(...bg)-Math.min(...bg)<10;const tolerance=26;const seen=new Uint8Array(w*h),q=new Int32Array(w*h);let head=0,tail=0;
+  function add(x,y){if(x<0||y<0||x>=w||y>=h)return;const n=y*w+x;if(seen[n])return;const i=n*4;const rr=d[i],gg=d[i+1],bb=d[i+2];const match=neutral?(Math.min(rr,gg,bb)>=230&&Math.max(rr,gg,bb)-Math.min(rr,gg,bb)<=9):Math.abs(rr-bg[0])+Math.abs(gg-bg[1])+Math.abs(bb-bg[2])<tolerance*3;if(match){seen[n]=1;q[tail++]=n}}
   for(let x=0;x<w;x++){add(x,0);add(x,h-1)}for(let y=0;y<h;y++){add(0,y);add(w-1,y)}
   while(head<tail){const n=q[head++],x=n%w,y=(n/w)|0;add(x-1,y);add(x+1,y);add(x,y-1);add(x,y+1)}
   for(let n=0;n<seen.length;n++)if(seen[n])d[n*4+3]=0;if(tail>0)bgRemoved=true;
@@ -582,12 +634,14 @@ function draw(phase){
  const body=autoBody||(img.complete&&img.naturalWidth?img:null);
  const bh=142*v.size/100,bw=body?bh*(body.width||body.naturalWidth)/(body.height||body.naturalHeight):0;
  function characterTransform(){ctx.translate(226+v.x+val('bodyX'),236+v.y+val('bodyY')-bob);ctx.rotate(sway);}
- if(showBody.checked&&body){ctx.save();characterTransform();ctx.drawImage(body,-bw/2,-bh,bw,bh);ctx.restore();}
+ const tap=(1-Math.cos(phase*2))/2,softFrame=softMode?armFrames[Math.round(tap*(armFrames.length-1))]:null;
+ if(showBody.checked&&body){ctx.save();characterTransform();ctx.drawImage(softFrame?.body||body,-bw/2,-bh,bw,bh);ctx.restore();}
  if(showLaptop.checked&&laptop.complete&&laptop.naturalWidth)ctx.drawImage(laptop,0,18,320,303);
  if(showArms.checked&&splitReady&&autoArms&&armCenter){
   const tap=(1-Math.cos(phase*2))/2;
   ctx.save();characterTransform();const f=armFrames[Math.round(tap*(armFrames.length-1))];
-  if(f){const sx=bw/autoArms.width,sy=bh/autoArms.height;ctx.drawImage(f.canvas,-bw/2+f.x*sx,-bh+f.y*sy,f.canvas.width*sx,f.canvas.height*sy);}
+  if(f?.soft){ctx.drawImage(f.canvas,-bw/2,-bh,bw,bh);}
+  else if(f){const sx=bw/autoArms.width,sy=bh/autoArms.height;ctx.drawImage(f.canvas,-bw/2+f.x*sx,-bh+f.y*sy,f.canvas.width*sx,f.canvas.height*sy);}
   else ctx.drawImage(autoArms,-bw/2,-bh,bw,bh);ctx.restore();
  }
 }
